@@ -4,6 +4,22 @@ All notable changes to Vaults are documented here.
 
 ---
 
+## 2.2.1-crafty.1 (client protocol v2)
+
+### Added
+- **Client-mod editor** (`PROTOCOL.md` v2): players with the CraftyVaults client mod edit all
+  their own pages in one screen. Server-authoritative clicks (pickup, shift-click, number-key
+  swap, throw, drag), up to 4 shulker boxes opened as panels, cursor returned on close/quit.
+- `/vault` and `/vault <own page>` open the editor for players whose client sent a v2 HELLO;
+  everyone else still gets the chest GUI.
+- Pages open in the editor are pinned in memory and share the same inventory as the chest GUI,
+  so a guest or admin editing the same page stays in sync (the owner's editor gets the page resent).
+
+### Changed
+- Client request rate limit raised from 60 to 200 per second.
+
+---
+
 ## 2.2.1
 
 ### Added

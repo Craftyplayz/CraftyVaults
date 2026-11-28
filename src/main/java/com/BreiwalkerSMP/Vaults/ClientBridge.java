@@ -1,5 +1,6 @@
 package com.BreiwalkerSMP.Vaults;
 
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.messaging.PluginMessageListener;
@@ -10,6 +11,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -18,26 +20,38 @@ import java.util.concurrent.ConcurrentHashMap;
 final class ClientBridge implements PluginMessageListener {
 
     static final String CHANNEL = "craftyvaults:main";
-    static final int PROTOCOL_VERSION = 1;
+    static final int PROTOCOL_VERSION = 2;
 
-    private static final int C_HELLO = 0, C_REQUEST_PAGE = 1, C_OPEN_PAGE = 2;
-    private static final int S_INFO = 0, S_PAGE = 1;
-    private static final int MAX_REQUESTS_PER_SECOND = 60;
+    private static final int C_HELLO = 0, C_REQUEST_PAGE = 1, C_OPEN_PAGE = 2, C_EDITOR_OPEN = 3,
+            C_CLICK = 4, C_DRAG = 5, C_PANEL_CLOSE = 6, C_EDITOR_CLOSE = 7;
+    static final int S_INFO = 0, S_PAGE = 1, S_SLOT = 2, S_PANEL = 3, S_PANEL_CLOSED = 4, S_OPEN_EDITOR = 5;
+    private static final int MAX_REQUESTS_PER_SECOND = 200;
+    private static final int MAX_DRAG_SLOTS = 200;
     private static final int MAX_MESSAGE_BYTES = 1_000_000;
 
     private final Vaults plugin;
     /** player -> {window start second, requests in window} */
     private final Map<UUID, long[]> rate = new ConcurrentHashMap<>();
+    /** Players that sent a v2 HELLO this session. */
+    private final Set<UUID> modded = ConcurrentHashMap.newKeySet();
+    private final Map<UUID, VaultEditor> editors = new ConcurrentHashMap<>();
 
     ClientBridge(Vaults plugin) { this.plugin = plugin; }
 
     @Override
     public void onPluginMessageReceived(String channel, Player player, byte[] message) {
         if (!CHANNEL.equals(channel) || !allow(player.getUniqueId())) return;
-        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(message))) {
-            int id = in.readUnsignedByte();
+        final int id;
+        final DataInputStream in = new DataInputStream(new ByteArrayInputStream(message));
+        try {
+            id = in.readUnsignedByte();
             switch (id) {
-                case C_HELLO -> sendInfo(player);
+                case C_HELLO -> {
+                    int version = in.available() >= 4 ? in.readInt() : 0;
+                    if (version == PROTOCOL_VERSION) modded.add(player.getUniqueId());
+                    else modded.remove(player.getUniqueId());
+                    onPlayer(player, () -> sendInfo(player, plugin.pageLimit(player.getUniqueId())));
+                }
                 case C_REQUEST_PAGE -> sendPage(player, in.readInt());
                 case C_OPEN_PAGE -> {
                     int page = in.readInt();
@@ -45,11 +59,55 @@ final class ClientBridge implements PluginMessageListener {
                         if (player.isOnline()) plugin.openVault(player, page, player.getUniqueId());
                     });
                 }
+                case C_EDITOR_OPEN -> onPlayer(player, () -> {
+                    VaultEditor old = editors.remove(player.getUniqueId());
+                    if (old != null) old.close();
+                    VaultEditor ed = new VaultEditor(plugin, this, player);
+                    editors.put(player.getUniqueId(), ed);
+                    ed.open();
+                });
+                case C_CLICK -> {
+                    VaultEditor.Addr a = readAddr(in);
+                    int action = in.readByte(), button = in.readByte();
+                    withEditor(player, ed -> ed.click(a, action, button));
+                }
+                case C_DRAG -> {
+                    int button = in.readByte(), count = in.readInt();
+                    if (count < 1 || count > MAX_DRAG_SLOTS) return;
+                    VaultEditor.Addr[] addrs = new VaultEditor.Addr[count];
+                    for (int i = 0; i < count; i++) addrs[i] = readAddr(in);
+                    withEditor(player, ed -> ed.drag(button, addrs));
+                }
+                case C_PANEL_CLOSE -> {
+                    int panel = in.readInt();
+                    withEditor(player, ed -> ed.closePanelByClient(panel));
+                }
+                case C_EDITOR_CLOSE -> onPlayer(player, () -> {
+                    VaultEditor ed = editors.remove(player.getUniqueId());
+                    if (ed != null) ed.close();
+                });
                 default -> { }
             }
         } catch (IOException ignored) {
             // Malformed packet from the client: drop it.
         }
+    }
+
+    private static VaultEditor.Addr readAddr(DataInputStream in) throws IOException {
+        return new VaultEditor.Addr(in.readByte(), in.readInt(), in.readInt());
+    }
+
+    /** Runs on the player's thread, directly when we are already on it (keeps packet order). */
+    private void onPlayer(Player player, Runnable r) {
+        if (Bukkit.isOwnedByCurrentRegion(player)) r.run();
+        else plugin.runOnPlayer(player, () -> { if (player.isOnline()) r.run(); });
+    }
+
+    private void withEditor(Player player, java.util.function.Consumer<VaultEditor> op) {
+        onPlayer(player, () -> {
+            VaultEditor ed = editors.get(player.getUniqueId());
+            if (ed != null) op.accept(ed);
+        });
     }
 
     private boolean allow(UUID id) {
@@ -61,17 +119,42 @@ final class ClientBridge implements PluginMessageListener {
         }
     }
 
-    private void sendInfo(Player player) {
-        int limit = plugin.pageLimit(player.getUniqueId());
+    // ─── Hooks from Vaults ──────────────────────────────────────────────
+
+    /** /vault for a player with the v2 mod: tell the client to open its editor. False if they don't have it. */
+    boolean openEditor(Player player) {
+        if (!modded.contains(player.getUniqueId())) return false;
+        send(player, out -> out.writeByte(S_OPEN_EDITOR));
+        return true;
+    }
+
+    void onQuit(Player player) {
+        UUID id = player.getUniqueId();
+        modded.remove(id);
+        rate.remove(id);
+        VaultEditor ed = editors.remove(id);
+        if (ed != null) ed.close();
+    }
+
+    /** Someone changed a page in the chest GUI: resend it to the owner's open editor next tick. */
+    void vaultChangedElsewhere(UUID owner, int page) {
+        VaultEditor ed = editors.get(owner);
+        if (ed != null) ed.scheduleRefresh(page);
+    }
+
+    // ─── Sending ────────────────────────────────────────────────────────
+
+    void sendInfo(Player player, int pageCount) {
         int rows = plugin.rows();
         send(player, out -> {
             out.writeByte(S_INFO);
             out.writeInt(PROTOCOL_VERSION);
-            out.writeInt(limit);
+            out.writeInt(pageCount);
             out.writeInt(rows);
         });
     }
 
+    /** v1 REQUEST_PAGE: snapshot now, encode off-thread. */
     private void sendPage(Player player, int page) {
         UUID self = player.getUniqueId();
         if (page < 1 || page > plugin.pageLimit(self)) return;
@@ -79,12 +162,7 @@ final class ClientBridge implements PluginMessageListener {
         CompletableFuture<ItemStack[]> contents = plugin.pageContents(self, page);
         contents.thenApplyAsync(items -> encodePage(page, slots, items), plugin.asyncExecutor())
                 .thenAccept(bytes -> {
-                    if (bytes == null) return;
-                    if (bytes.length > MAX_MESSAGE_BYTES) {
-                        plugin.getLogger().warning("Vault page " + page + " of " + player.getName()
-                                + " is too large to send to the client mod (" + bytes.length + " bytes).");
-                        return;
-                    }
+                    if (bytes == null || !fits(player, bytes)) return;
                     plugin.runOnPlayer(player, () -> {
                         if (player.isOnline()) player.sendPluginMessage(plugin, CHANNEL, bytes);
                     });
@@ -95,7 +173,54 @@ final class ClientBridge implements PluginMessageListener {
                 });
     }
 
-    private static byte[] encodePage(int page, int slots, ItemStack[] items) {
+    /** Editor path: encode and send right away so it stays ordered with SLOT messages. */
+    void sendPageNow(Player player, int page, int slots, ItemStack[] items) {
+        byte[] bytes = encodePage(page, slots, items);
+        if (bytes != null && fits(player, bytes)) player.sendPluginMessage(plugin, CHANNEL, bytes);
+    }
+
+    void sendSlot(Player player, int area, int index, int slot, ItemStack item) {
+        send(player, out -> {
+            out.writeByte(S_SLOT);
+            out.writeByte(area);
+            out.writeInt(index);
+            out.writeInt(slot);
+            writeItem(out, item);
+        });
+    }
+
+    void sendPanel(Player player, int panel, int page, int slot, ItemStack[] items) {
+        send(player, out -> {
+            out.writeByte(S_PANEL);
+            out.writeInt(panel);
+            out.writeInt(page);
+            out.writeInt(slot);
+            for (ItemStack it : items) writeItem(out, it);
+        });
+    }
+
+    void sendPanelClosed(Player player, int panel) {
+        send(player, out -> {
+            out.writeByte(S_PANEL_CLOSED);
+            out.writeInt(panel);
+        });
+    }
+
+    private static void writeItem(DataOutputStream out, ItemStack it) throws IOException {
+        if (it == null || it.isEmpty()) { out.writeInt(-1); return; }
+        byte[] blob = it.serializeAsBytes();
+        out.writeInt(blob.length);
+        out.write(blob);
+    }
+
+    private boolean fits(Player player, byte[] bytes) {
+        if (bytes.length <= MAX_MESSAGE_BYTES) return true;
+        plugin.getLogger().warning("CraftyVaults message for " + player.getName()
+                + " is too large to send to the client mod (" + bytes.length + " bytes).");
+        return false;
+    }
+
+    static byte[] encodePage(int page, int slots, ItemStack[] items) {
         try {
             ByteArrayOutputStream body = new ByteArrayOutputStream();
             int count = 0;
@@ -134,6 +259,7 @@ final class ClientBridge implements PluginMessageListener {
         } catch (IOException ignored) {
             return;
         }
-        player.sendPluginMessage(plugin, CHANNEL, bytes.toByteArray());
+        byte[] b = bytes.toByteArray();
+        if (fits(player, b)) player.sendPluginMessage(plugin, CHANNEL, b);
     }
 }

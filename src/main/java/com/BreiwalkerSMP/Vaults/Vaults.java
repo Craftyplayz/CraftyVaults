@@ -20,6 +20,7 @@ import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.inventory.ItemStack;
@@ -38,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -52,6 +54,9 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
     private final Map<String, CompletableFuture<Void>> pendingSaves = new ConcurrentHashMap<>();
     /** Last page limit seen per owner, so guests/admins can open offline owners' vaults. Persisted in DB meta. */
     private final Map<UUID, Integer> knownLimits = new ConcurrentHashMap<>();
+    /** Pages kept in memory while their owner has the client-mod editor open; tryEvict skips them. */
+    private final Set<String> pinned = ConcurrentHashMap.newKeySet();
+    private ClientBridge bridge;
 
     private NamespacedKey navKey;
     private Executor asyncExecutor;
@@ -74,7 +79,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         @Override public Inventory getInventory() { return inventory; }
     }
 
-    private static final class VaultSession {
+    static final class VaultSession {
         final UUID owner; final int page; final Inventory inventory;
         final ReentrantLock lock = new ReentrantLock();
         VaultSession(UUID owner, int page, Inventory inv) {
@@ -132,7 +137,10 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
 
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getMessenger().registerOutgoingPluginChannel(this, ClientBridge.CHANNEL);
-        getServer().getMessenger().registerIncomingPluginChannel(this, ClientBridge.CHANNEL, new ClientBridge(this));
+        bridge = new ClientBridge(this);
+        getServer().getMessenger().registerIncomingPluginChannel(this, ClientBridge.CHANNEL, bridge);
+        try { VaultEditor.selfCheck(); }
+        catch (Throwable t) { getLogger().severe("VaultEditor self-check failed: " + t); }
         initMetrics();
         startUserCountRefresh();
     }
@@ -222,6 +230,11 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         pageLimit(e.getPlayer().getUniqueId()); // records the limit so shares work while they're offline
     }
 
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent e) {
+        if (bridge != null) bridge.onQuit(e.getPlayer());
+    }
+
     // ─── Messages ────────────────────────────────────────────────────────
 
     Component msg(String key, String... replacements) {
@@ -270,7 +283,12 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         if (args.length > 0) {
             // /vault <page>. shortcut: an all-digit player name is read as a page number, use /vault <name> <page> for those.
             Integer ownPage = parsePage(args[0]);
-            if (ownPage != null) { openVault(player, ownPage, player.getUniqueId()); return true; }
+            if (ownPage != null) {
+                // shortcut: OPEN_EDITOR carries no page, so the client mod shows its overview, not that page.
+                if (ownPage >= 1 && ownPage <= pageLimit(player.getUniqueId()) && bridge.openEditor(player)) return true;
+                openVault(player, ownPage, player.getUniqueId());
+                return true;
+            }
 
             String sub = args[0].toLowerCase(Locale.ROOT);
             if (sub.equals("shared")) { showSharedList(player); return true; }
@@ -300,7 +318,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             return true;
         }
 
-        openVault(player, 1, player.getUniqueId());
+        if (!bridge.openEditor(player)) openVault(player, 1, player.getUniqueId());
         return true;
     }
 
@@ -383,15 +401,35 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             return;
         }
 
-        final int rows = rows();
-        final String rawTitle = getConfig().getString("vault-settings.title", "Vault %page%")
-                .replace("%page%", String.valueOf(page));
-        final Component title = LegacyComponentSerializer.legacySection().deserialize(rawTitle);
-
         final String cacheKey = key(targetUUID, page);
 
         VaultSession cached = sessions.get(cacheKey);
         if (cached != null) { openSession(player, cached, totalPages); return; }
+
+        loadSession(targetUUID, page).thenAccept(session -> {
+            if (!player.isOnline()) return;
+            runOnPlayer(player, () -> { if (player.isOnline()) openSession(player, session, totalPages); });
+        }).exceptionally(ex -> {
+            getLogger().warning("Failed to load vault " + cacheKey + ": " + ex);
+            if (player.isOnline())
+                runOnPlayer(player, () -> player.sendMessage(msg("vault-load-failed")));
+            return null;
+        });
+    }
+
+    /**
+     * The shared in-memory session for a page, loading it from the database if needed. Chest GUI
+     * viewers and the client-mod editor all get the same Inventory object.
+     */
+    CompletableFuture<VaultSession> loadSession(UUID targetUUID, int page) {
+        final String cacheKey = key(targetUUID, page);
+        VaultSession cached = sessions.get(cacheKey);
+        if (cached != null) return CompletableFuture.completedFuture(cached);
+
+        final int rows = rows();
+        final String rawTitle = getConfig().getString("vault-settings.title", "Vault %page%")
+                .replace("%page%", String.valueOf(page));
+        final Component title = LegacyComponentSerializer.legacySection().deserialize(rawTitle);
 
         CompletableFuture<VaultSession> future = loadingFutures.computeIfAbsent(cacheKey, k -> {
             CompletableFuture<VaultSession> created = new CompletableFuture<>();
@@ -421,17 +459,22 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             return created;
         });
 
-        future.thenAccept(session -> {
+        return future.thenApply(session -> {
             sessions.putIfAbsent(cacheKey, session);
-            VaultSession actual = sessions.get(cacheKey);
-            if (!player.isOnline()) return;
-            runOnPlayer(player, () -> { if (player.isOnline()) openSession(player, actual, totalPages); });
-        }).exceptionally(ex -> {
-            getLogger().warning("Failed to load vault " + cacheKey + ": " + ex);
-            if (player.isOnline())
-                runOnPlayer(player, () -> player.sendMessage(msg("vault-load-failed")));
-            return null;
+            return sessions.get(cacheKey);
         });
+    }
+
+    /** The page's session if it is in memory, else null. */
+    VaultSession liveSession(UUID owner, int page) { return sessions.get(key(owner, page)); }
+
+    /** Keeps a page in memory while its owner's editor is open. */
+    void pin(UUID owner, int page) { pinned.add(key(owner, page)); }
+
+    void unpin(UUID owner, int page) {
+        String k = key(owner, page);
+        pinned.remove(k);
+        tryEvict(k);
     }
 
     private void openSession(Player player, VaultSession session, int totalPages) {
@@ -462,7 +505,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         }
     }
 
-    private ItemStack[] snapshot(Inventory inv) {
+    ItemStack[] snapshot(Inventory inv) {
         ItemStack[] raw = inv.getContents();
         ItemStack[] out = new ItemStack[raw.length];
         for (int i = 0; i < raw.length; i++) {
@@ -475,7 +518,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         return itemStackArrayToBytes(snapshot(inv));
     }
 
-    private void saveVaultContent(UUID ownerUUID, int page, Inventory inv) {
+    void saveVaultContent(UUID ownerUUID, int page, Inventory inv) {
         final String cacheKey = key(ownerUUID, page);
 
         ItemStack[] snap;
@@ -509,7 +552,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         Runnable check = () -> {
             VaultSession s = sessions.get(cacheKey);
             if (s == null) return;
-            if (!s.inventory.getViewers().isEmpty()) return;
+            if (!s.inventory.getViewers().isEmpty() || pinned.contains(cacheKey)) return;
             CompletableFuture<Void> p = pendingSaves.get(cacheKey);
             if (p != null && !p.isDone()) return;
             sessions.remove(cacheKey, s);
@@ -613,6 +656,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
                 e.setCancelled(true); e.setCursor(null);
             }
         } finally { if (lock != null) lock.unlock(); }
+        bridge.vaultChangedElsewhere(holder.getOwnerUUID(), holder.getPage());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST)
@@ -627,6 +671,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
                 if (slot == size - 1 || slot == size - 9) { e.setCancelled(true); return; }
             }
         } finally { if (lock != null) lock.unlock(); }
+        bridge.vaultChangedElsewhere(holder.getOwnerUUID(), holder.getPage());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
