@@ -50,6 +50,8 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
     private final Map<String, VaultSession> sessions = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<VaultSession>> loadingFutures = new ConcurrentHashMap<>();
     private final Map<String, CompletableFuture<Void>> pendingSaves = new ConcurrentHashMap<>();
+    /** Last page limit seen per owner, so guests/admins can open offline owners' vaults. Persisted in DB meta. */
+    private final Map<UUID, Integer> knownLimits = new ConcurrentHashMap<>();
 
     private NamespacedKey navKey;
     private Executor asyncExecutor;
@@ -144,6 +146,8 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         }
 
         getServer().getPluginManager().registerEvents(this, this);
+        getServer().getMessenger().registerOutgoingPluginChannel(this, ClientBridge.CHANNEL);
+        getServer().getMessenger().registerIncomingPluginChannel(this, ClientBridge.CHANNEL, new ClientBridge(this));
         checkForUpdates();
         initMetrics();
         startUserCountRefresh();
@@ -157,7 +161,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         try {
             var metrics = new org.bstats.bukkit.Metrics(this, 29399);
             metrics.addCustomChart(new org.bstats.charts.SimplePie("total_pages",
-                    () -> String.valueOf(getConfig().getInt("vault-settings.total-pages", 2))));
+                    () -> String.valueOf(defaultPages())));
             // Only ever read the cached volatile / config here — never touch the database.
             metrics.addCustomChart(new org.bstats.charts.SimplePie("vault_users",
                     () -> bucketVaultUsers(cachedVaultUsers)));
@@ -286,6 +290,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent e) {
+        pageLimit(e.getPlayer().getUniqueId()); // records the limit so shares work while they're offline
         if (!updateAvailable) return;
         if (!getConfig().getBoolean("update-checker.notify-ops-on-join", true)) return;
         Player p = e.getPlayer();
@@ -358,6 +363,10 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         }
 
         if (args.length > 0) {
+            // /vault <page>. shortcut: an all-digit player name is read as a page number, use /vault <name> <page> for those.
+            Integer ownPage = parsePage(args[0]);
+            if (ownPage != null) { openVault(player, ownPage, player.getUniqueId()); return true; }
+
             String sub = args[0].toLowerCase(Locale.ROOT);
             if (sub.equals("shared")) { showSharedList(player); return true; }
 
@@ -372,6 +381,8 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             }
 
             final String lookupName = args[0];
+            final Integer parsed = args.length >= 2 ? parsePage(args[1]) : null;
+            final int targetPage = parsed != null ? parsed : 1;
             CompletableFuture.runAsync(() -> {
                 OfflinePlayer target = Bukkit.getOfflinePlayer(lookupName);
                 if (!target.hasPlayedBefore()) {
@@ -379,7 +390,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
                     return;
                 }
                 UUID targetUUID = target.getUniqueId();
-                openVaultChecked(player, 1, targetUUID);
+                openVaultChecked(player, targetPage, targetUUID);
             }, asyncExecutor);
             return true;
         }
@@ -438,12 +449,14 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
      * {@link DatabaseManager#isSharedWith} round-trip before the inventory is shown.
      */
     void openVaultChecked(Player p, int page, UUID ownerUUID) {
-        if (p.getUniqueId().equals(ownerUUID) || p.isOp() || p.hasPermission("vaults.admin")) {
+        boolean admin = p.isOp() || p.hasPermission("vaults.admin");
+        if (p.getUniqueId().equals(ownerUUID) || (admin && limitKnown(ownerUUID))) {
             runOnPlayer(p, () -> { if (p.isOnline()) openVault(p, page, ownerUUID); });
             return;
         }
         CompletableFuture.runAsync(() -> {
-            boolean shared = db != null && db.isSharedWith(ownerUUID, p.getUniqueId());
+            loadStoredLimit(ownerUUID);
+            boolean shared = admin || (db != null && db.isSharedWith(ownerUUID, p.getUniqueId()));
             runOnPlayer(p, () -> {
                 if (!p.isOnline()) return;
                 if (shared) {
@@ -459,10 +472,13 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
     // ─── Vault open logic (unchanged except load path) ───────────────────
 
     public void openVault(Player player, int page, UUID targetUUID) {
-        final int totalPages = Math.max(1, getConfig().getInt("vault-settings.total-pages", 2));
-        if (page < 1 || page > totalPages) return;
+        final int totalPages = pageLimit(targetUUID);
+        if (page < 1 || page > totalPages) {
+            player.sendMessage(msg("page-out-of-range", "%max%", String.valueOf(totalPages)));
+            return;
+        }
 
-        final int rows = Math.max(1, Math.min(6, getConfig().getInt("vault-settings.rows", 6)));
+        final int rows = rows();
         final String rawTitle = getConfig().getString("vault-settings.title", "Vault %page%")
                 .replace("%page%", String.valueOf(page));
         final Component title = LegacyComponentSerializer.legacySection().deserialize(rawTitle);
@@ -725,6 +741,68 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         return s != null ? s.lock : null;
     }
 
+    // ─── Page limits (vaults.amount.<n>, e.g. granted with LuckPerms) ────
+
+    private static final String LIMIT_META_PREFIX = "page_limit:";
+
+    int defaultPages() { return Math.max(1, getConfig().getInt("vault-settings.total-pages", 2)); }
+
+    int maxPages() { return Math.max(defaultPages(), getConfig().getInt("vault-settings.max-pages", 100)); }
+
+    int rows() { return Math.max(1, Math.min(6, getConfig().getInt("vault-settings.rows", 6))); }
+
+    /**
+     * Pages {@code owner} may use: the highest {@code vaults.amount.<n>} they hold, else
+     * {@code total-pages}. Offline owners use the last limit recorded while they were online.
+     */
+    int pageLimit(UUID owner) {
+        Player p = Bukkit.getPlayer(owner);
+        if (p == null) return knownLimits.getOrDefault(owner, defaultPages());
+        int base = defaultPages(), limit = base;
+        for (int n = maxPages(); n > base; n--) {
+            if (p.hasPermission("vaults.amount." + n)) { limit = n; break; }
+        }
+        Integer prev = knownLimits.put(owner, limit);
+        if (prev == null || prev != limit) {
+            final int store = limit;
+            CompletableFuture.runAsync(() -> { if (db != null) db.setMeta(LIMIT_META_PREFIX + owner, String.valueOf(store)); }, asyncExecutor);
+        }
+        return limit;
+    }
+
+    private boolean limitKnown(UUID owner) {
+        return Bukkit.getPlayer(owner) != null || knownLimits.containsKey(owner);
+    }
+
+    /** Blocking DB read; call off the main thread. */
+    private void loadStoredLimit(UUID owner) {
+        if (limitKnown(owner) || db == null) return;
+        String v = db.getMeta(LIMIT_META_PREFIX + owner);
+        if (v == null) return;
+        try { knownLimits.putIfAbsent(owner, Integer.parseInt(v)); } catch (NumberFormatException ignored) { }
+    }
+
+    private static Integer parsePage(String s) {
+        if (s.isEmpty() || s.length() > 6) return null;
+        for (int i = 0; i < s.length(); i++) if (!Character.isDigit(s.charAt(i))) return null;
+        return Integer.parseInt(s);
+    }
+
+    /** Current contents of a page (live inventory if open, else from the DB), nav items removed. */
+    CompletableFuture<ItemStack[]> pageContents(UUID owner, int page) {
+        VaultSession s = sessions.get(key(owner, page));
+        if (s != null) {
+            s.lock.lock();
+            try { return CompletableFuture.completedFuture(snapshot(s.inventory)); }
+            finally { s.lock.unlock(); }
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            ItemStack[] items = loadItems(owner, page);
+            for (int i = 0; i < items.length; i++) if (isNavItem(items[i])) items[i] = null;
+            return items;
+        }, asyncExecutor);
+    }
+
     // ─── Helpers ─────────────────────────────────────────────────────────
 
     private boolean isNavItem(ItemStack i) {
@@ -774,6 +852,13 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             List<String> out = new ArrayList<>();
             for (String opt : List.of("share", "unshare", "shared"))
                 if (opt.startsWith(prefix)) out.add(opt);
+            if (s instanceof Player p) {
+                int limit = pageLimit(p.getUniqueId());
+                for (int i = 1; i <= limit; i++) {
+                    String n = String.valueOf(i);
+                    if (n.startsWith(prefix)) out.add(n);
+                }
+            }
             return out;
         }
         if (args.length == 2) {

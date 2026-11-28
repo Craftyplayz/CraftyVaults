@@ -11,7 +11,7 @@ libraries:
 commands:
   vault:
     description: Open your vault
-    usage: /vault [share|unshare|shared|<player>]
+    usage: /vault [<page>|<player> [page]|share|unshare|shared]
   vaultadmin:
     description: Manage Vaults
     aliases: [va]
@@ -23,4 +23,3 @@ permissions:
     default: op
   vaults.update:
     description: Receive update notifications
-    default: op

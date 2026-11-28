@@ -1,4 +1,23 @@
-# Vaults
+# CraftyVaults
+
+Fork of [Breiwalker/Vaults](https://github.com/Breiwalker/Vaults) 2.2.1, built for Paper 26.3
+(Java 25). The in-game plugin name stays `Vaults` so existing `plugins/Vaults/vaults.db` data
+keeps working.
+
+Added in this fork:
+
+- **Per-player page counts:** grant `vaults.amount.<n>` (e.g. with LuckPerms:
+  `/lp group vip permission set vaults.amount.10`). The highest one wins; players without one get
+  `vault-settings.total-pages`. `vault-settings.max-pages` caps it (operators get the cap).
+- **`/vault <page>`** opens that page of your vault; `/vault <player> <page>` for shared vaults.
+- **Client mod support:** the `craftyvaults:main` plugin channel lets the CraftyVaults Fabric mod
+  show all your pages at once. See [PROTOCOL.md](PROTOCOL.md).
+
+Build: `./gradlew build` → `build/libs/CraftyVaults-<version>.jar`.
+
+---
+
+# Vaults (upstream README)
 
 A per-player, multi-page vault plugin for **Paper** and **Folia** servers. Each player gets a
 configurable number of pages (up to 6 rows each), stored in SQLite, and can optionally share

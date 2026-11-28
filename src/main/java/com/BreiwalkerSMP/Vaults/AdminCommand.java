@@ -64,8 +64,8 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             return;
         }
         final String name = args[1];
-        final int totalPages = Math.max(1, plugin.getConfig().getInt("vault-settings.total-pages", 2));
-        final int page = Math.max(1, Math.min(totalPages, parseInt(args.length >= 3 ? args[2] : null, 1)));
+        // Upper bound is the owner's own page limit, checked in openVault.
+        final int page = Math.max(1, parseInt(args.length >= 3 ? args[2] : null, 1));
         CompletableFuture.runAsync(() -> {
             OfflinePlayer target = Bukkit.getOfflinePlayer(name);
             if (!target.hasPlayedBefore()) {
@@ -270,7 +270,8 @@ public final class AdminCommand implements CommandExecutor, TabCompleter {
             if (sub.equals("clear")) {
                 List<String> options = new ArrayList<>();
                 options.add("all");
-                int total = Math.max(1, plugin.getConfig().getInt("vault-settings.total-pages", 2));
+                Player online = Bukkit.getPlayerExact(args[1]);
+                int total = online != null ? plugin.pageLimit(online.getUniqueId()) : plugin.defaultPages();
                 for (int i = 1; i <= total; i++) options.add(String.valueOf(i));
                 return filter(options, args[2]);
             }

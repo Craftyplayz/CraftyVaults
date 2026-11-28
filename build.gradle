@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'com.BreiwalkerSMP'
-version = '2.2.1'
+version = '2.2.1-crafty.1'
 
 repositories {
     mavenCentral()
@@ -16,13 +16,13 @@ repositories {
 }
 
 dependencies {
-    compileOnly("io.papermc.paper:paper-api:1.20.6-R0.1-SNAPSHOT")
+    compileOnly("io.papermc.paper:paper-api:26.3.build.263-stable")
     implementation("org.bstats:bstats-bukkit:3.1.0")
     compileOnly("org.xerial:sqlite-jdbc:3.46.0.0")
 }
 
 tasks.named("runServer") {
-    minecraftVersion("1.20.5")
+    minecraftVersion("26.3")
 }
 
 tasks.named("shadowJar") {
@@ -38,7 +38,7 @@ tasks.named("build") {
     dependsOn(tasks.named("shadowJar"))
 }
 
-def targetJavaVersion = 21
+def targetJavaVersion = 25
 java {
     def javaVersion = JavaVersion.toVersion(targetJavaVersion)
     sourceCompatibility = javaVersion

@@ -1,12 +1,16 @@
 # Internal config schema version. Do not edit manually.
-config-version: 3
+config-version: 4
 
 # ─── Vault Settings ──────────────────────────────────────────────────────
 vault-settings:
   # Number of rows per vault page (1-6)
   rows: 6
-  # Total number of pages per vault
+  # Pages a player gets when they have no vaults.amount.<n> permission.
+  # Grant more per player/group with LuckPerms, e.g.: /lp group vip permission set vaults.amount.10
+  # The highest vaults.amount.<n> a player has wins.
   total-pages: 2
+  # Highest page count any vaults.amount.<n> permission can grant (operators get this many).
+  max-pages: 100
   # Title shown when opening a vault. %page% = current page number
   title: "Vault %page%"
 
@@ -38,6 +42,7 @@ messages:
   unshare-none: "&e%player% &7doesn't have access."
   no-permission: "&cYou don't have permission."
   vault-load-failed: "&cFailed to load vault. Please try again."
+  page-out-of-range: "&cYou only have &e%max% &cvault page(s)."
 
   # Shared list
   shared-list-header: "&eVault access:"

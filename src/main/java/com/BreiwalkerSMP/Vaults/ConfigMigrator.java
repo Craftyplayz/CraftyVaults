@@ -17,7 +17,7 @@ import java.io.File;
  */
 public final class ConfigMigrator {
 
-    public static final int CURRENT_CONFIG_VERSION = 3;
+    public static final int CURRENT_CONFIG_VERSION = 4;
 
     private ConfigMigrator() {
     }
@@ -69,6 +69,8 @@ public final class ConfigMigrator {
             // v2 -> v3: added the telemetry section. No keys were renamed, so this step is
             // empty; new keys are merged in by {@link #migrate}.
             case 2 -> { }
+            // v3 -> v4: added vault-settings.max-pages and page-out-of-range (merged in by migrate).
+            case 3 -> { }
             default -> { }
         }
     }
