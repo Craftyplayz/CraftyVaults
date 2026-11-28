@@ -21,3 +21,39 @@ permissions:
   vaults.admin:
     description: Manage any player's vault and shares
     default: op
+  vaults.station.*:
+    description: Use every workstation icon in the client-mod vault editor
+    default: true
+    children:
+      vaults.station.crafting: true
+      vaults.station.anvil: true
+      vaults.station.stonecutter: true
+      vaults.station.smithing: true
+      vaults.station.grindstone: true
+      vaults.station.loom: true
+      vaults.station.cartography: true
+      vaults.station.enderchest: true
+  vaults.station.crafting:
+    description: Open the crafting from the vault editor sidebar
+    default: true
+  vaults.station.anvil:
+    description: Open the anvil from the vault editor sidebar
+    default: true
+  vaults.station.stonecutter:
+    description: Open the stonecutter from the vault editor sidebar
+    default: true
+  vaults.station.smithing:
+    description: Open the smithing from the vault editor sidebar
+    default: true
+  vaults.station.grindstone:
+    description: Open the grindstone from the vault editor sidebar
+    default: true
+  vaults.station.loom:
+    description: Open the loom from the vault editor sidebar
+    default: true
+  vaults.station.cartography:
+    description: Open the cartography table from the vault editor sidebar
+    default: true
+  vaults.station.enderchest:
+    description: Open your ender chest from the vault editor sidebar
+    default: true

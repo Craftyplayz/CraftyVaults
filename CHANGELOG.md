@@ -4,6 +4,21 @@ All notable changes to Vaults are documented here.
 
 ---
 
+## Unreleased (client protocol v2, backwards compatible)
+
+### Added
+- **Auto-replace for shulker panels** (client mod): right-click a panel title to give that spot a rule.
+  "Refill when empty" opens the next matching box when the open one runs out (food, rockets);
+  "Replace when full" opens the next box with room (bulk filling). Match by name, color, or an item it holds.
+  Replacements come only from the vault page the rule was set from.
+  Rules are per spot and per server, and ruled spots fill when the editor opens.
+- "Replace when full" crafts a new shulker box from 2 shulker shells + 1 chest in the vault when no
+  box with room is left (needs the crafting station permission).
+- `OPEN_SHULKER` takes a target panel in its button byte; new `CRAFT_SHULKER` click action (`PROTOCOL.md`).
+- Saved open panels reopen in the same spot they were in.
+
+---
+
 ## 2.2.1-crafty.1 (client protocol v2)
 
 ### Added

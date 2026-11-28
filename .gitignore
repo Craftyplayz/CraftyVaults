@@ -7,3 +7,4 @@
 /relay/.dev.vars
 /relay/node_modules/
 /relay/.wrangler/
+bin/

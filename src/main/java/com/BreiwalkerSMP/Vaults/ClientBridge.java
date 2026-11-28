@@ -2,6 +2,8 @@ package com.BreiwalkerSMP.Vaults;
 
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
+import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.inventory.InventoryView;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.messaging.PluginMessageListener;
 
@@ -23,8 +25,10 @@ final class ClientBridge implements PluginMessageListener {
     static final int PROTOCOL_VERSION = 2;
 
     private static final int C_HELLO = 0, C_REQUEST_PAGE = 1, C_OPEN_PAGE = 2, C_EDITOR_OPEN = 3,
-            C_CLICK = 4, C_DRAG = 5, C_PANEL_CLOSE = 6, C_EDITOR_CLOSE = 7;
-    static final int S_INFO = 0, S_PAGE = 1, S_SLOT = 2, S_PANEL = 3, S_PANEL_CLOSED = 4, S_OPEN_EDITOR = 5;
+            C_CLICK = 4, C_DRAG = 5, C_PANEL_CLOSE = 6, C_EDITOR_CLOSE = 7, C_OPEN_STATION = 8, C_STONECUTTER_SELECT = 9;
+    /** Station index -> permission suffix (vaults.station.<name>). Order is part of the protocol. */
+    static final String[] STATIONS = { "crafting", "anvil", "stonecutter", "smithing", "grindstone", "loom", "cartography", "enderchest" };
+    static final int S_INFO = 0, S_PAGE = 1, S_SLOT = 2, S_PANEL = 3, S_PANEL_CLOSED = 4, S_OPEN_EDITOR = 5, S_CONTAINER = 6, S_STONECUTTER_RECIPES = 7;
     private static final int MAX_REQUESTS_PER_SECOND = 200;
     private static final int MAX_DRAG_SLOTS = 200;
     private static final int MAX_MESSAGE_BYTES = 1_000_000;
@@ -35,6 +39,8 @@ final class ClientBridge implements PluginMessageListener {
     /** Players that sent a v2 HELLO this session. */
     private final Set<UUID> modded = ConcurrentHashMap.newKeySet();
     private final Map<UUID, VaultEditor> editors = new ConcurrentHashMap<>();
+    /** Players in a station menu opened from the editor; closing it reopens the editor. */
+    private final Set<UUID> inStation = ConcurrentHashMap.newKeySet();
 
     ClientBridge(Vaults plugin) { this.plugin = plugin; }
 
@@ -86,6 +92,14 @@ final class ClientBridge implements PluginMessageListener {
                     VaultEditor ed = editors.remove(player.getUniqueId());
                     if (ed != null) ed.close();
                 });
+                case C_OPEN_STATION -> {
+                    int station = in.readUnsignedByte();
+                    onPlayer(player, () -> openStation(player, station));
+                }
+                case C_STONECUTTER_SELECT -> {
+                    int index = in.readInt();
+                    withEditor(player, ed -> ed.selectRecipe(index));
+                }
                 default -> { }
             }
         } catch (IOException ignored) {
@@ -128,12 +142,56 @@ final class ClientBridge implements PluginMessageListener {
         return true;
     }
 
+    /** Opens a vanilla workstation with no block (closing the editor first, which returns the cursor). */
+    private void openStation(Player player, int station) {
+        if (station < 0 || station >= STATIONS.length || !player.hasPermission("vaults.station." + STATIONS[station])) return;
+        VaultEditor ed = editors.remove(player.getUniqueId());
+        if (ed != null) ed.close();
+        InventoryView view = switch (station) {
+            case 0 -> player.openWorkbench(null, true);
+            case 1 -> player.openAnvil(null, true);
+            case 2 -> player.openStonecutter(null, true);
+            case 3 -> player.openSmithingTable(null, true);
+            case 4 -> player.openGrindstone(null, true);
+            case 5 -> player.openLoom(null, true);
+            case 6 -> player.openCartographyTable(null, true);
+            default -> player.openInventory(player.getEnderChest());
+        };
+        if (view != null) inStation.add(player.getUniqueId());
+    }
+
+    /** Any inventory closed: if it was a station opened from the editor, reopen the editor next tick. */
+    void stationClosed(Player player) {
+        if (!inStation.remove(player.getUniqueId())) return;
+        plugin.runOnPlayer(player, () -> {
+            // Skip if something else opened in the meantime (another plugin's menu, a chest).
+            if (player.isOnline() && player.getOpenInventory().getType() == InventoryType.CRAFTING) openEditor(player);
+        });
+    }
+
+    static int stationMask(Player player) {
+        int mask = 0;
+        for (int i = 0; i < STATIONS.length; i++)
+            if (player.hasPermission("vaults.station." + STATIONS[i])) mask |= 1 << i;
+        return mask;
+    }
+
     void onQuit(Player player) {
         UUID id = player.getUniqueId();
+        inStation.remove(id);
         modded.remove(id);
         rate.remove(id);
         VaultEditor ed = editors.remove(id);
         if (ed != null) ed.close();
+    }
+
+    /** Plugin disable: return every open editor's cursor, grid and stonecutter input. */
+    void closeAll() {
+        for (UUID id : editors.keySet()) {
+            VaultEditor ed = editors.remove(id);
+            // Items go back first; the page save/unpin after it may throw while disabled (no scheduling), onDisable flushes pages itself.
+            if (ed != null) try { ed.close(); } catch (RuntimeException ex) { plugin.getLogger().fine("Editor close on disable: " + ex); }
+        }
     }
 
     /** Someone changed a page in the chest GUI: resend it to the owner's open editor next tick. */
@@ -145,12 +203,13 @@ final class ClientBridge implements PluginMessageListener {
     // ─── Sending ────────────────────────────────────────────────────────
 
     void sendInfo(Player player, int pageCount) {
-        int rows = plugin.rows();
+        int rows = plugin.rows(), stations = stationMask(player);
         send(player, out -> {
             out.writeByte(S_INFO);
             out.writeInt(PROTOCOL_VERSION);
             out.writeInt(pageCount);
             out.writeInt(rows);
+            out.writeInt(stations);
         });
     }
 
@@ -186,6 +245,24 @@ final class ClientBridge implements PluginMessageListener {
             out.writeInt(index);
             out.writeInt(slot);
             writeItem(out, item);
+        });
+    }
+
+    void sendContainer(Player player, int area, ItemStack[] items) {
+        send(player, out -> {
+            out.writeByte(S_CONTAINER);
+            out.writeByte(area);
+            out.writeInt(items.length);
+            for (ItemStack it : items) writeItem(out, it);
+        });
+    }
+
+    void sendStonecutterRecipes(Player player, int selected, java.util.List<ItemStack> results) {
+        send(player, out -> {
+            out.writeByte(S_STONECUTTER_RECIPES);
+            out.writeInt(selected);
+            out.writeInt(results.size());
+            for (ItemStack it : results) writeItem(out, it);
         });
     }
 

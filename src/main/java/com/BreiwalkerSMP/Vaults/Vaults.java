@@ -196,6 +196,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
     @Override
     public void onDisable() {
         cancelUserCountRefresh();
+        if (bridge != null) bridge.closeAll();
 
         // Wait for the async DB init to settle so we never close after it opens.
         if (dbInitFuture != null) {
@@ -672,6 +673,11 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             }
         } finally { if (lock != null) lock.unlock(); }
         bridge.vaultChangedElsewhere(holder.getOwnerUUID(), holder.getPage());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onStationClose(InventoryCloseEvent e) {
+        if (bridge != null && e.getPlayer() instanceof Player p) bridge.stationClosed(p);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
