@@ -21,5 +21,3 @@ permissions:
   vaults.admin:
     description: Manage any player's vault and shares
     default: op
-  vaults.update:
-    description: Receive update notifications

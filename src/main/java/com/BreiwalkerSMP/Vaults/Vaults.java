@@ -58,12 +58,7 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
     private DatabaseManager db;
     private volatile CompletableFuture<Void> dbInitFuture;
 
-    private volatile String latestVersion = null;
-    private volatile String latestVersionType = "release";
-    private volatile boolean updateAvailable = false;
-
     private volatile int cachedVaultUsers = 0;
-    private TelemetryReporter telemetry;
     private ScheduledTask userCountTask;
 
     // ─── Holder & Session (unchanged) ────────────────────────────────────
@@ -97,20 +92,11 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             ConfigMigrator.migrate(this);
         } catch (Throwable t) {
             getLogger().warning("Config migration failed: " + t.getMessage());
-            reportTelemetryError(t);
         }
 
         navKey = new NamespacedKey(this, "nav");
 
         asyncExecutor = r -> Bukkit.getAsyncScheduler().runNow(this, t -> r.run());
-
-        // Construct early (reads config + state only) so failures further down can be reported.
-        // The startup/heartbeat schedule is started later, after metrics, by telemetry.init().
-        try {
-            telemetry = new TelemetryReporter(this);
-        } catch (Throwable t) {
-            getLogger().warning("Failed to initialize telemetry: " + t.getMessage());
-        }
 
         // ─── Database init (async, then migrate) ─────────────────────────
         File dbFile    = new File(getDataFolder(), "vaults.db");
@@ -123,7 +109,6 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
                 db.migrateFromYamlIfNeeded();
             } catch (SQLException ex) {
                 getLogger().severe("Failed to open database: " + ex.getMessage());
-                reportTelemetryError(ex);
                 runOnMain(() -> getServer().getPluginManager().disablePlugin(this));
             }
         }, asyncExecutor);
@@ -148,13 +133,8 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         getServer().getPluginManager().registerEvents(this, this);
         getServer().getMessenger().registerOutgoingPluginChannel(this, ClientBridge.CHANNEL);
         getServer().getMessenger().registerIncomingPluginChannel(this, ClientBridge.CHANNEL, new ClientBridge(this));
-        checkForUpdates();
         initMetrics();
         startUserCountRefresh();
-        if (telemetry != null) {
-            try { telemetry.init(); }
-            catch (Throwable t) { getLogger().warning("Failed to start telemetry: " + t.getMessage()); }
-        }
     }
 
     private void initMetrics() {
@@ -165,11 +145,8 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             // Only ever read the cached volatile / config here — never touch the database.
             metrics.addCustomChart(new org.bstats.charts.SimplePie("vault_users",
                     () -> bucketVaultUsers(cachedVaultUsers)));
-            metrics.addCustomChart(new org.bstats.charts.SimplePie("update_checker",
-                    () -> getConfig().getBoolean("update-checker.enabled", true) ? "enabled" : "disabled"));
         } catch (Throwable t) {
             getLogger().warning("Failed to initialize bStats: " + t.getMessage());
-            reportTelemetryError(t);
         }
     }
 
@@ -208,24 +185,8 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         }
     }
 
-    void reportTelemetryError(Throwable t) {
-        TelemetryReporter r = telemetry;
-        if (r == null || t == null) return;
-        try { r.reportError(t); } catch (Throwable ignored) { }
-    }
-
-    /** Rebuilds the telemetry schedule without duplicating tasks (used by /vaultadmin reload). */
-    void restartTelemetry() {
-        TelemetryReporter r = telemetry;
-        if (r == null) return;
-        try { r.reload(); } catch (Throwable ignored) { }
-    }
-
     @Override
     public void onDisable() {
-        if (telemetry != null) {
-            try { telemetry.shutdown(); } catch (Throwable ignored) { }
-        }
         cancelUserCountRefresh();
 
         // Wait for the async DB init to settle so we never close after it opens.
@@ -256,68 +217,12 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
         if (db != null) db.close();
     }
 
-    // ─── Update checker ──────────────────────────────────────────────────
-
-    private void checkForUpdates() {
-        if (!getConfig().getBoolean("update-checker.enabled", true)) return;
-        CompletableFuture.runAsync(() -> {
-            String channel = getConfig().getString("update-checker.channel", "release");
-            UpdateChecker checker = new UpdateChecker(getLogger(), getDescription().getVersion(),
-                    serverMinecraftVersion(), channel);
-            String newVersion = checker.check();
-            if (newVersion == null) return;
-
-            latestVersion = newVersion;
-            latestVersionType = checker.getLatestVersionType();
-            updateAvailable = true;
-
-            if (getConfig().getBoolean("update-checker.notify-console", true)) {
-                getServer().getConsoleSender().sendMessage(rawMsg(updateMessageKey("update-available"),
-                        "%version%", newVersion, "%current%", getDescription().getVersion()));
-                getServer().getConsoleSender().sendMessage(rawMsg("update-download"));
-            }
-        }, asyncExecutor);
-    }
-
-    String serverMinecraftVersion() {
-        try {
-            String v = Bukkit.getMinecraftVersion();
-            return v != null ? v : "";
-        } catch (Throwable t) {
-            return "";
-        }
-    }
-
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent e) {
         pageLimit(e.getPlayer().getUniqueId()); // records the limit so shares work while they're offline
-        if (!updateAvailable) return;
-        if (!getConfig().getBoolean("update-checker.notify-ops-on-join", true)) return;
-        Player p = e.getPlayer();
-        String perm = getConfig().getString("update-checker.notify-permission", "vaults.update");
-        if (!p.isOp() && !p.hasPermission(perm)) return;
-        runOnPlayer(p, () -> {
-            p.sendMessage(msg(updateMessageKey("update-available"),
-                    "%version%", latestVersion,
-                    "%current%", getDescription().getVersion()));
-            p.sendMessage(rawMsg("update-download"));
-        });
     }
 
-    /**
-     * Picks a channel-specific update message ({@code <base>-beta} / {@code <base>-alpha}) when the
-     * newest available version is a pre-release and the key is present in config; otherwise {@code base}.
-     */
-    private String updateMessageKey(String base) {
-        String type = latestVersionType;
-        if ("beta".equals(type) || "alpha".equals(type)) {
-            String candidate = base + "-" + type;
-            if (getConfig().contains("messages." + candidate)) return candidate;
-        }
-        return base;
-    }
-
-    // ─── Messages (unchanged) ────────────────────────────────────────────
+    // ─── Messages ────────────────────────────────────────────────────────
 
     Component msg(String key, String... replacements) {
         String prefix = getConfig().getString("messages.prefix", "");
@@ -523,7 +428,6 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             runOnPlayer(player, () -> { if (player.isOnline()) openSession(player, actual, totalPages); });
         }).exceptionally(ex -> {
             getLogger().warning("Failed to load vault " + cacheKey + ": " + ex);
-            reportTelemetryError(ex);
             if (player.isOnline())
                 runOnPlayer(player, () -> player.sendMessage(msg("vault-load-failed")));
             return null;
@@ -554,7 +458,6 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
             return itemStackArrayFromBytes(blob);
         } catch (Exception ex) {
             getLogger().warning("Failed to deserialize vault " + owner + " p" + page + ": " + ex.getMessage());
-            reportTelemetryError(ex);
             return new ItemStack[0];
         }
     }
@@ -592,7 +495,6 @@ public class Vaults extends JavaPlugin implements Listener, CommandExecutor, Tab
                 db.savePage(ownerUUID, page, itemStackArrayToBytes(finalSnap));
             } catch (Exception ex) {
                 getLogger().warning("Failed to save vault " + cacheKey + ": " + ex.getMessage());
-                reportTelemetryError(ex);
             }
         }, asyncExecutor);
 

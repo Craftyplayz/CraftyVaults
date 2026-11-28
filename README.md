@@ -13,6 +13,9 @@ Added in this fork:
 - **Client mod support:** the `craftyvaults:main` plugin channel lets the CraftyVaults Fabric mod
   show all your pages at once. See [PROTOCOL.md](PROTOCOL.md).
 
+- **Removed:** the upstream update checker and telemetry (and their config keys, which are deleted from
+  existing configs on first start). bStats metrics are still on; opt out in `plugins/bStats/config.yml`.
+
 Build: `./gradlew build` → `build/libs/CraftyVaults-<version>.jar`.
 
 ---

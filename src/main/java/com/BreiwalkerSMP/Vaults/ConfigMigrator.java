@@ -70,7 +70,15 @@ public final class ConfigMigrator {
             // empty; new keys are merged in by {@link #migrate}.
             case 2 -> { }
             // v3 -> v4: added vault-settings.max-pages and page-out-of-range (merged in by migrate).
-            case 3 -> { }
+            // CraftyVaults also removed the update checker and telemetry.
+            case 3 -> {
+                config.set("update-checker", null);
+                config.set("telemetry", null);
+                for (String k : new String[]{"update-available", "update-available-beta",
+                        "update-available-alpha", "update-download"}) {
+                    config.set("messages." + k, null);
+                }
+            }
             default -> { }
         }
     }
